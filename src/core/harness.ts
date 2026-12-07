@@ -1,0 +1,258 @@
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createModels, createProvider, type Model } from "@earendil-works/pi-ai";
+import { stream, streamSimple } from "@earendil-works/pi-ai/api/openai-completions";
+import {
+  createRegistry,
+  defineExtension,
+  Harness,
+  section,
+  type ConversationId,
+  type EntryRecord,
+  type Report,
+  type SetTimer,
+  type SubmissionId,
+} from "@earendil-works/pi-durable";
+import type { SpanExporter } from "@opentelemetry/sdk-trace-base";
+import { openSharedSqlite, type SharedSqliteAdapter } from "../storage/sqlite-adapter.js";
+import {
+  createOtelLangfuseTelemetry,
+  createTelemetryBridgeExtension,
+  type LangfuseOtlpInput,
+  type OtelLangfuseTelemetryHandle,
+} from "../telemetry/otel-langfuse.js";
+import { createTrustedWriteNoteTool } from "../tools/trusted/write-note.js";
+import { createFetchWebTool } from "../tools/untrusted/fetch-web.js";
+
+export interface VeriVaultRuntimeOptions {
+  readonly dbPath: string;
+  readonly vaultDir: string;
+  readonly apiKey?: string;
+  readonly baseUrl?: string;
+  readonly modelId?: string;
+  readonly telemetryExporter?: SpanExporter;
+  readonly langfuse?: LangfuseOtlpInput;
+  readonly canaryTokens?: readonly string[];
+  readonly now?: () => number;
+  readonly setTimer?: SetTimer;
+  readonly onReport?: (report: Report) => void;
+}
+
+export interface ResearchUrlInput {
+  readonly url: string;
+  readonly topic?: string;
+  readonly requestId?: string;
+}
+
+export interface ResearchUrlResult {
+  readonly conversationId: ConversationId;
+  readonly submissionId: SubmissionId;
+  readonly status: "done" | "unanswered";
+  readonly answerText: string;
+}
+
+export interface VeriVaultRuntime {
+  readonly adapter: SharedSqliteAdapter;
+  readonly harness: Harness;
+  readonly telemetry: OtelLangfuseTelemetryHandle;
+  runResearchUrl(input: ResearchUrlInput): Promise<ResearchUrlResult>;
+  getConversationEntries(conversationId: ConversationId): Promise<readonly EntryRecord[]>;
+  close(): Promise<void>;
+}
+
+function createOpenAICompatibleModels(options: {
+  readonly apiKey: string;
+  readonly baseUrl: string;
+  readonly modelId: string;
+}) {
+  const modelDef: Model<"openai-completions"> = {
+    id: options.modelId,
+    name: options.modelId,
+    api: "openai-completions",
+    provider: "openai",
+    baseUrl: options.baseUrl,
+    input: ["text"],
+    reasoning: false,
+    contextWindow: 128_000,
+    maxTokens: 4_096,
+    cost: {
+      input: 0.15,
+      output: 0.6,
+      cacheRead: 0.075,
+      cacheWrite: 0,
+    },
+  };
+
+  const provider = createProvider<"openai-completions">({
+    id: "openai",
+    name: "OpenAI Compatible",
+    baseUrl: options.baseUrl,
+    auth: {
+      apiKey: {
+        name: "Config API Key",
+        resolve: async () => ({ auth: { apiKey: options.apiKey }, source: "config" }),
+      },
+    },
+    models: [modelDef],
+    api: {
+      stream,
+      streamSimple,
+    },
+  });
+
+  const models = createModels();
+  models.setProvider(provider);
+  return models;
+}
+
+function extractAnswerText(entries: readonly EntryRecord[]): string {
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const entry = entries[i];
+    if (!entry?.model) {
+      continue;
+    }
+    for (const msg of entry.model) {
+      if (msg.role === "assistant") {
+        const texts = msg.content
+          .filter((block): block is { type: "text"; text: string } => block.type === "text")
+          .map((block) => block.text);
+        if (texts.length > 0) {
+          return texts.join("\n").trim();
+        }
+      }
+    }
+  }
+  return "";
+}
+
+/**
+ * Opens the Week 1 VeriVault durable runtime: shared SQLite (`prefix: "pi_"`),
+ * Pi Durable Harness, research tools (`fetch_web`, `write_note`), and OTel telemetry bridge.
+ */
+export async function createVeriVaultRuntime(
+  options: VeriVaultRuntimeOptions,
+): Promise<VeriVaultRuntime> {
+  const apiKey = options.apiKey ?? process.env.OPENAI_API_KEY ?? "sk-offline-replay";
+  const baseUrl = (options.baseUrl ?? process.env.OPENAI_BASE_URL ?? "https://api.openai.com/v1").replace(
+    /\/+$/,
+    "",
+  );
+  const modelId = options.modelId ?? process.env.VERIVAULT_MODEL_ID ?? "gpt-4o-mini";
+
+  const shared = await openSharedSqlite(options.dbPath);
+  const telemetry = createOtelLangfuseTelemetry({
+    serviceName: "verivault",
+    exporter: options.telemetryExporter,
+    langfuse: options.langfuse,
+    canaryTokens: options.canaryTokens,
+  });
+
+  const fetchWebTool = createFetchWebTool();
+  const writeNoteTool = createTrustedWriteNoteTool({
+    vaultDir: options.vaultDir,
+    adapter: shared.adapter,
+  });
+
+  const researchExtension = defineExtension({
+    name: "verivault-research",
+    sections: [
+      section("role", () =>
+        [
+          "You are VeriVault, a reliable local-first research agent.",
+          "When given a URL, fetch it with fetch_web, synthesize concise structured Markdown notes, save them via write_note, and reply with the saved relative path.",
+        ].join(" "),
+      ),
+    ],
+    tools: [fetchWebTool, writeNoteTool],
+  });
+
+  const bridgeExtension = createTelemetryBridgeExtension({
+    tracer: telemetry.tracer,
+    canaryTokens: options.canaryTokens,
+  });
+
+  const registry = createRegistry();
+  registry.install(researchExtension);
+  registry.install(bridgeExtension);
+
+  const models = createOpenAICompatibleModels({ apiKey, baseUrl, modelId });
+
+  const harness = await Harness.open(
+    shared.storage,
+    {
+      models,
+      registry,
+      telemetry: telemetry.telemetry,
+      now: options.now,
+      setTimer: options.setTimer,
+      onReport: options.onReport,
+      settings: {
+        retry: { enabled: true, maxRetries: 2, baseDelayMs: 50 },
+      },
+    },
+    BACKGROUND_CONTEXT,
+  );
+
+  let closed = false;
+
+  return {
+    adapter: shared.adapter,
+    harness,
+    telemetry,
+    async runResearchUrl(input: ResearchUrlInput): Promise<ResearchUrlResult> {
+      const root = await harness.root(BACKGROUND_CONTEXT, {
+        agent: {
+          model: { provider: "openai", modelId },
+        },
+      });
+
+      const prompt = input.topic
+        ? `Research topic "${input.topic}" from ${input.url} and save a Markdown note to the Vault.`
+        : `Research ${input.url} and save a concise Markdown note to the Vault.`;
+
+      const submission = await root.submit(
+        {
+          type: "input",
+          content: prompt,
+          requestId: input.requestId,
+        },
+        BACKGROUND_CONTEXT,
+      );
+
+      const settled = await submission.wait(BACKGROUND_CONTEXT);
+      let answerText = "";
+      if (settled.status === "done") {
+        const page = await root.entries(
+          { minEntryId: settled.answer, maxEntryId: settled.answer },
+          1,
+          undefined,
+          BACKGROUND_CONTEXT,
+        );
+        answerText = extractAnswerText(page.items);
+      }
+
+      return {
+        conversationId: root.id,
+        submissionId: submission.id,
+        status: settled.status,
+        answerText,
+      };
+    },
+    async getConversationEntries(conversationId: ConversationId): Promise<readonly EntryRecord[]> {
+      const conv = await harness.conversation(conversationId, BACKGROUND_CONTEXT);
+      if (!conv) {
+        return [];
+      }
+      const page = await conv.entries({ order: "ascending" }, 100, undefined, BACKGROUND_CONTEXT);
+      return page.items;
+    },
+    async close(): Promise<void> {
+      if (closed) {
+        return;
+      }
+      closed = true;
+      await harness.close(BACKGROUND_CONTEXT);
+      await telemetry.shutdown();
+      await shared.close();
+    },
+  };
+}

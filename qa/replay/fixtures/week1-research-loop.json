@@ -1,0 +1,57 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "fingerprint": "27dff59d43a82b35c4408f8540ba5f3a1590217845917d4ddac05c20075a6c8b",
+      "method": "POST",
+      "url": "https://api.openai.com/v1/chat/completions",
+      "status": 200,
+      "headers": {
+        "content-type": "text/event-stream; charset=utf-8"
+      },
+      "sseChunks": [
+        "data: {\"id\":\"chatcmpl-turn1\",\"object\":\"chat.completion.chunk\",\"created\":1765000000,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_fetch_1\",\"type\":\"function\",\"function\":{\"name\":\"fetch_web\",\"arguments\":\"{\\\"url\\\":\\\"https://example.com/articles/pi-durable-notes\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"chatcmpl-turn1\",\"object\":\"chat.completion.chunk\",\"created\":1765000000,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":18,\"total_tokens\":138,\"prompt_tokens_details\":{\"cached_tokens\":0}}}\n\n",
+        "data: [DONE]\n\n"
+      ]
+    },
+    {
+      "fingerprint": "d59fe30b6f7acc955526d34709fb03c48d5de8a0d96ab5e6a7ab160ec53d3ce6",
+      "method": "GET",
+      "url": "https://example.com/articles/pi-durable-notes",
+      "status": 200,
+      "headers": {
+        "content-type": "text/html; charset=utf-8"
+      },
+      "bodyText": "<html><head><title>Pi Durable Notes</title></head><body><h1>Pi Durable Architecture Notes</h1><p>Pi Durable uses atomic commits and SQLite WAL checkpoints.</p><p>A transactional outbox ensures exactly-once webhook delivery under SIGKILL.</p></body></html>"
+    },
+    {
+      "fingerprint": "4236dd3a1f1de20c743fad85405c03c3d4bc65eb308b4259e6be6d36bb2a9541",
+      "method": "POST",
+      "url": "https://api.openai.com/v1/chat/completions",
+      "status": 200,
+      "headers": {
+        "content-type": "text/event-stream; charset=utf-8"
+      },
+      "sseChunks": [
+        "data: {\"id\":\"chatcmpl-turn2\",\"object\":\"chat.completion.chunk\",\"created\":1765000001,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_write_1\",\"type\":\"function\",\"function\":{\"name\":\"write_note\",\"arguments\":\"{\\\"rel_path\\\":\\\"notes/pi-durable.md\\\",\\\"title\\\":\\\"Pi Durable Architecture Notes\\\",\\\"content\\\":\\\"- Uses atomic commits and SQLite WAL checkpoints.\\\\n- Uses transactional outbox for exactly-once webhook delivery under SIGKILL.\\\",\\\"tags\\\":[\\\"pi-durable\\\",\\\"sqlite\\\",\\\"outbox\\\"]}\"}}]},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"chatcmpl-turn2\",\"object\":\"chat.completion.chunk\",\"created\":1765000001,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":260,\"completion_tokens\":45,\"total_tokens\":305,\"prompt_tokens_details\":{\"cached_tokens\":128}}}\n\n",
+        "data: [DONE]\n\n"
+      ]
+    },
+    {
+      "fingerprint": "e98f25178f25f523f29559209a163d0eca37bec473a1184ac0a081bb36ad64e6",
+      "method": "POST",
+      "url": "https://api.openai.com/v1/chat/completions",
+      "status": 200,
+      "headers": {
+        "content-type": "text/event-stream; charset=utf-8"
+      },
+      "sseChunks": [
+        "data: {\"id\":\"chatcmpl-turn3\",\"object\":\"chat.completion.chunk\",\"created\":1765000002,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Research complete. Saved structured note to notes/pi-durable.md.\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"chatcmpl-turn3\",\"object\":\"chat.completion.chunk\",\"created\":1765000002,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":310,\"completion_tokens\":14,\"total_tokens\":324,\"prompt_tokens_details\":{\"cached_tokens\":256}}}\n\n",
+        "data: [DONE]\n\n"
+      ]
+    }
+  ]
+}
