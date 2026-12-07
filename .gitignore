@@ -24,3 +24,7 @@ coverage/
 *.log
 .DS_Store
 Thumbs.db
+
+# Windows chaos / test scratch directories
+.tmp-chaos/
+.tmp-test/
