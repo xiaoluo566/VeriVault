@@ -16,7 +16,8 @@
     "test:replay": "node --no-warnings=ExperimentalWarning ./node_modules/vitest/vitest.mjs run qa/replay",
     "test:telemetry": "node --no-warnings=ExperimentalWarning ./node_modules/vitest/vitest.mjs run qa/telemetry",
     "test:e2e": "node --no-warnings=ExperimentalWarning ./node_modules/vitest/vitest.mjs run qa/e2e",
-    "test:coverage": "node --no-warnings=ExperimentalWarning ./node_modules/vitest/vitest.mjs run --coverage"
+    "test:coverage": "node --no-warnings=ExperimentalWarning ./node_modules/vitest/vitest.mjs run --coverage",
+    "demo:langfuse": "node --no-warnings=ExperimentalWarning ./node_modules/tsx/dist/cli.mjs scripts/demo-langfuse.ts"
   },
   "dependencies": {
     "@earendil-works/chord": "1.8.0",

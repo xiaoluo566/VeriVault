@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { SetTimer } from "@earendil-works/pi-durable";
-import { bypass, http, HttpResponse } from "msw";
+import { bypass, http, HttpResponse, passthrough } from "msw";
 import { setupServer } from "msw/node";
 
 export type ReplayMode = "replay" | "record" | "live";
@@ -109,6 +109,7 @@ export interface HttpReplayFixture {
 export interface HttpReplayProxyOptions {
   readonly mode?: ReplayMode;
   readonly fixturePath: string;
+  readonly passthroughHosts?: readonly string[];
 }
 
 export interface HttpReplayProxyHandle {
@@ -193,6 +194,21 @@ export async function createHttpReplayProxy(
 
   const recordedEntries: HttpReplayEntry[] = [];
   const unmatchedRequests: string[] = [];
+  const passthroughHostSet = new Set(
+    (options.passthroughHosts ?? []).map((host) => host.trim().toLowerCase()).filter(Boolean),
+  );
+
+  const shouldPassthrough = (url: string): boolean => {
+    if (passthroughHostSet.size === 0) {
+      return false;
+    }
+    try {
+      const hostname = new URL(url).hostname.toLowerCase();
+      return passthroughHostSet.has(hostname);
+    } catch {
+      return false;
+    }
+  };
 
   if (mode === "replay") {
     const raw = await readFile(options.fixturePath, "utf8");
@@ -208,6 +224,9 @@ export async function createHttpReplayProxy(
 
     const replayServer = setupServer(
       http.all("*", async ({ request }) => {
+        if (shouldPassthrough(request.url)) {
+          return passthrough();
+        }
         const bodyText =
           request.method === "GET" || request.method === "HEAD"
             ? undefined
@@ -244,6 +263,9 @@ export async function createHttpReplayProxy(
   // mode === "record"
   const recordServer = setupServer(
     http.all("*", async ({ request }) => {
+      if (shouldPassthrough(request.url)) {
+        return passthrough();
+      }
       const bodyText =
         request.method === "GET" || request.method === "HEAD"
           ? undefined

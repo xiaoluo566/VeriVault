@@ -207,6 +207,37 @@ describe("HTTP / SSE MSW Replay Proxy", () => {
     expect(parsed.entries).toHaveLength(2);
     expect(parsed.entries[1]?.sseChunks).toBeDefined();
   });
+
+  it("allows passthroughHosts to bypass MSW replay interception", async () => {
+    const dir = await makeTempDir();
+    const fixturePath = join(dir, "empty-fixture.json");
+    await writeFile(fixturePath, JSON.stringify({ version: 1, entries: [] }), "utf8");
+
+    const server = createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end("bypassed-ok");
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") {
+      throw new Error("Unexpected server address");
+    }
+
+    const proxy = await createHttpReplayProxy({
+      mode: "replay",
+      fixturePath,
+      passthroughHosts: ["127.0.0.1"],
+    });
+    try {
+      const res = await fetch(`http://127.0.0.1:${address.port}/health`);
+      expect(res.status).toBe(200);
+      expect(await res.text()).toBe("bypassed-ok");
+      expect(proxy.unmatchedRequests).toEqual([]);
+    } finally {
+      await proxy.stop();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });
 
 describe("Virtual Clock & stdio MCP Recorder", () => {
