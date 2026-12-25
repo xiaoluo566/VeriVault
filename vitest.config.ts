@@ -3,6 +3,7 @@ import { defineConfig } from "vitest/config";
 export default defineConfig({
   test: {
     environment: "node",
+    pool: "threads",
     include: ["qa/**/*.spec.ts", "src/**/*.spec.ts"],
     execArgv: ["--no-warnings=ExperimentalWarning"],
     testTimeout: 15000,

@@ -57,7 +57,8 @@ if (!targetUrl) {
     <h1>VeriVault Architecture Brief</h1>
     <p>VeriVault is a local-first durable async research agent built on Pi Durable 1.8.0 and Node.js SQLite WAL.</p>
     <ul>
-      <li>SharedSqliteAdapter serializes Pi Durable tables (prefix pi_) and business tables in one database file.</li>
+      <li>NodeSqliteDatabase serializes Pi Durable (pi_*) and business operations on one connection.</li>
+      <li>Immutable source evidence supports evolving notes with citations and protected human annotations.</li>
       <li>Transactional Outbox with idempotency keys prevents duplicate webhooks after SIGKILL recovery.</li>
       <li>Clean-Room sub-conversations use createConversation with zero history and empty tools to block prompt injection.</li>
       <li>OpenTelemetry exports unified W3C traceparent spans with secret redaction to Langfuse Cloud.</li>

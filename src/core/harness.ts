@@ -20,7 +20,9 @@ import {
   type SubmissionId,
 } from "@earendil-works/pi-durable";
 import type { SpanExporter } from "@opentelemetry/sdk-trace-base";
-import { openSharedSqlite, type SharedSqliteAdapter } from "../storage/sqlite-adapter.js";
+import type { NodeSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/node";
+import { openSharedDb } from "../storage/db.js";
+import { resolveVaultLayout, type VaultLayoutConfig } from "../storage/vault-config.js";
 import {
   createOtelLangfuseTelemetry,
   createTelemetryBridgeExtension,
@@ -28,7 +30,7 @@ import {
   type LangfuseOtlpInput,
   type OtelLangfuseTelemetryHandle,
 } from "../telemetry/otel-langfuse.js";
-import { createTrustedWriteNoteTool } from "../tools/trusted/write-note.js";
+import { createSaveSourceTool, createTrustedWriteNoteTool } from "../tools/trusted/write-note.js";
 import { createFetchWebTool } from "../tools/untrusted/fetch-web.js";
 
 export type OpenAIApiFormat = "openai-completions" | "openai-responses";
@@ -44,6 +46,7 @@ export function parseOpenAIApiFormat(raw?: string): OpenAIApiFormat {
 export interface VeriVaultRuntimeOptions {
   readonly dbPath: string;
   readonly vaultDir: string;
+  readonly vaultLayout?: Partial<VaultLayoutConfig>;
   readonly apiKey?: string;
   readonly baseUrl?: string;
   readonly modelId?: string;
@@ -72,7 +75,8 @@ export interface ResearchUrlResult {
 }
 
 export interface VeriVaultRuntime {
-  readonly adapter: SharedSqliteAdapter;
+  readonly db: NodeSqliteDatabase;
+  readonly vaultLayout: VaultLayoutConfig;
   readonly harness: Harness;
   readonly telemetry: OtelLangfuseTelemetryHandle;
   readonly apiFormat: OpenAIApiFormat;
@@ -177,7 +181,7 @@ function extractAnswerText(entries: readonly EntryRecord[]): string {
 
 /**
  * Opens the Week 1 VeriVault durable runtime: shared SQLite (`prefix: "pi_"`),
- * Pi Durable Harness, research tools (`fetch_web`, `write_note`), and OTel telemetry bridge.
+ * Pi Durable Harness, dual-layer research tools, and OTel telemetry bridge.
  */
 export async function createVeriVaultRuntime(
   options: VeriVaultRuntimeOptions,
@@ -196,7 +200,8 @@ export async function createVeriVaultRuntime(
       ? resolveLangfuseConfigFromEnv()
       : undefined);
 
-  const shared = await openSharedSqlite(options.dbPath);
+  const vaultLayout = resolveVaultLayout(options.vaultLayout);
+  const shared = await openSharedDb(options.dbPath);
   const telemetry = createOtelLangfuseTelemetry({
     serviceName: "verivault",
     exporter: options.telemetryExporter,
@@ -204,11 +209,7 @@ export async function createVeriVaultRuntime(
     canaryTokens: options.canaryTokens,
   });
 
-  const fetchWebTool = createFetchWebTool();
-  const writeNoteTool = createTrustedWriteNoteTool({
-    vaultDir: options.vaultDir,
-    adapter: shared.adapter,
-  });
+  const vault = { vaultDir: options.vaultDir, db: shared.db, layout: vaultLayout };
 
   const researchExtension = defineExtension({
     name: "verivault-research",
@@ -216,11 +217,14 @@ export async function createVeriVaultRuntime(
       section("role", () =>
         [
           "You are VeriVault, a reliable local-first research agent.",
-          "When given a URL, fetch it with fetch_web, synthesize concise structured Markdown notes, save them via write_note, and reply with the saved relative path.",
+          "Fetch the URL with fetch_web.",
+          `Use save_source to persist the fetched text as immutable evidence in ${vaultLayout.sourcesDir}/.`,
+          `Synthesize a theme note with write_note under ${vaultLayout.notesDir}/. Include the saved path in sources and cite it inline as [[${vaultLayout.sourcesDir}/<slug>]].`,
+          "Reply with both saved relative paths.",
         ].join(" "),
       ),
     ],
-    tools: [fetchWebTool, writeNoteTool],
+    tools: [createFetchWebTool(), createSaveSourceTool(vault), createTrustedWriteNoteTool(vault)],
   });
 
   const bridgeExtension = createTelemetryBridgeExtension({
@@ -235,7 +239,7 @@ export async function createVeriVaultRuntime(
   const models = createOpenAICompatibleModels({ apiKey, baseUrl, modelId, apiFormat });
 
   const harness = await Harness.open(
-    shared.storage,
+    shared.piStorage,
     {
       models,
       registry,
@@ -253,7 +257,8 @@ export async function createVeriVaultRuntime(
   let closed = false;
 
   return {
-    adapter: shared.adapter,
+    db: shared.db,
+    vaultLayout,
     harness,
     telemetry,
     apiFormat,

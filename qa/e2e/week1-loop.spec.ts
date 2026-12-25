@@ -1,4 +1,5 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -6,12 +7,26 @@ import type { ToolExecutionApi } from "@earendil-works/pi-durable";
 import { InMemorySpanExporter } from "@opentelemetry/sdk-trace-base";
 import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createVeriVaultRuntime, parseOpenAIApiFormat } from "../../src/core/harness.js";
-import { openSharedSqliteAdapter, applyBusinessSchema } from "../../src/storage/sqlite-adapter.js";
-import { createTrustedWriteNoteTool } from "../../src/tools/trusted/write-note.js";
+import { openSharedDb } from "../../src/storage/db.js";
+import { parseFrontmatter, VaultFrontmatterSchema } from "../../src/storage/vault-lint.js";
+import { createSaveSourceTool, createTrustedWriteNoteTool } from "../../src/tools/trusted/write-note.js";
 import { createFetchWebTool, stripHtmlToText } from "../../src/tools/untrusted/fetch-web.js";
 import { createHttpReplayProxy, createVirtualClock } from "../replay/proxy.js";
+
+const mockApi = { taskId: 99, conversationId: 1, now: () => 1_765_000_000_000 } as unknown as ToolExecutionApi;
+const url = "https://example.com/articles/pi-durable-notes";
+const sourcePath = "sources/pi-durable-notes.md";
+const notePath = "notes/pi-durable.md";
+const sha256 = (content: string) => createHash("sha256").update(content).digest("hex");
+
+function expectRejected(result: unknown, code: string) {
+  expect(result).toMatchObject({
+    isError: true,
+    output: [{ type: "text", text: expect.stringContaining(code) }],
+  });
+}
 
 const tempDirs: string[] = [];
 
@@ -21,7 +36,13 @@ async function makeTempDir(prefix: string): Promise<string> {
   return dir;
 }
 
+beforeEach(() => {
+  vi.stubEnv("VAULT_SOURCES_DIR", undefined);
+  vi.stubEnv("VAULT_NOTES_DIR", undefined);
+});
+
 afterEach(async () => {
+  vi.unstubAllEnvs();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) {
@@ -60,7 +81,6 @@ describe("Week 1 Tools Unit & Boundary Contracts", () => {
     expect(cleaned).not.toContain("hidden");
 
     const fetchTool = createFetchWebTool({ maxChars: 120 });
-    const mockApi = { taskId: 1, conversationId: 1 } as unknown as ToolExecutionApi;
     const badRes = await fetchTool.execute(
       { url: "file:///etc/passwd" },
       mockApi,
@@ -69,24 +89,98 @@ describe("Week 1 Tools Unit & Boundary Contracts", () => {
     expect("isError" in badRes && badRes.isError).toBe(true);
   });
 
-  it("write_note rejects path traversal, absolute paths, and non-markdown files", async () => {
-    const dir = await makeTempDir("verivault-note-guard-");
-    const adapter = await openSharedSqliteAdapter(":memory:");
+  it("fetch_web returns validators and the SHA-256 of cleaned text", async () => {
+    const headers = { etag: '"v1"', "last-modified": "Wed, 03 Dec 2025 12:00:00 GMT" };
+    const server = setupServer(http.get(url, () => HttpResponse.html("<p>A &amp; B</p>", { headers })));
+    server.listen({ onUnhandledRequest: "error" });
     try {
-      await applyBusinessSchema(adapter);
-      const writeTool = createTrustedWriteNoteTool({ vaultDir: dir, adapter });
-      const mockApi = { taskId: 99, conversationId: 1 } as unknown as ToolExecutionApi;
-
-      for (const badPath of ["../escape.md", "/abs/path.md", "notes/script.ts"]) {
-        const res = await writeTool.execute(
-          { rel_path: badPath, title: "Bad", content: "bad" },
-          mockApi,
-          BACKGROUND_CONTEXT,
-        );
-        expect("isError" in res && res.isError).toBe(true);
-      }
+      const result = await createFetchWebTool().execute({ url }, mockApi, BACKGROUND_CONTEXT);
+      expect(result).toMatchObject({
+        output: [{ type: "text", text: "A & B" }],
+        details: { etag: headers.etag, lastModified: headers["last-modified"], contentSha256: sha256("A & B") },
+      });
     } finally {
-      await adapter.close();
+      server.close();
+    }
+  });
+
+  it("save_source normalizes slugs and only permits identical replays", async () => {
+    const vaultDir = await makeTempDir("verivault-source-");
+    const shared = await openSharedDb(":memory:");
+    try {
+      const tool = createSaveSourceTool({ vaultDir, db: shared.db });
+      const args = { slug: "pi-durable-notes", title: "Pi", source_url: url, content: "Original" };
+      const save = (overrides: Partial<typeof args>) =>
+        tool.execute({ ...args, ...overrides }, mockApi, BACKGROUND_CONTEXT);
+      for (const slug of ["../escape", "nested/doc", "nested\\doc", ".."]) {
+        expectRejected(await save({ slug }), "INVALID_PATH");
+      }
+      await save({});
+      const path = join(vaultDir, sourcePath);
+      const original = await readFile(path, "utf8");
+      expect(parseFrontmatter(original)?.data).toMatchObject({ content_sha256: sha256(args.content) });
+      expect(await save({ slug: "pi-durable-notes.md" })).toMatchObject({ details: { already_exists: true } });
+      expectRejected(await save({ content: "Changed" }), "SOURCE_OVERWRITE_FORBIDDEN");
+      expect(await readFile(path, "utf8")).toBe(original);
+      expect(await shared.db.all("SELECT version FROM vault_docs")).toEqual([{ version: 1 }]);
+    } finally {
+      await shared.close();
+    }
+  });
+
+  it("write_note rejects unsafe paths, invalid frontmatter, and missing citations", async () => {
+    const vaultDir = await makeTempDir("verivault-guard-");
+    const shared = await openSharedDb(":memory:");
+    try {
+      const tool = createTrustedWriteNoteTool({ vaultDir, db: shared.db });
+      const write = (rel_path: string, content = "bad", sources: string[] = []) =>
+        tool.execute({ rel_path, title: "Bad", content, sources }, mockApi, BACKGROUND_CONTEXT);
+      for (const path of ["../escape.md", "/abs/path.md", "notes/script.ts", "sources/doc.md"]) {
+        expectRejected(await write(path), "INVALID_PATH");
+      }
+      expectRejected(await write(notePath, "---\r\ntitle: Bad\r\n---\r\nBad"), "INVALID_FRONTMATTER");
+      expectRejected(await write(notePath, "Bad", [sourcePath]), "DANGLING_SOURCE_LINK");
+      expectRejected(await write(notePath), "MISSING_SOURCE_CITATION");
+      expect(await shared.db.all("SELECT rel_path FROM vault_docs")).toEqual([]);
+    } finally {
+      await shared.close();
+    }
+  });
+
+  it("write_note preserves manual bytes on edits and rejects tampered full documents", async () => {
+    const vaultDir = await makeTempDir("verivault-edit-");
+    const shared = await openSharedDb(":memory:");
+    try {
+      const layout = { notesDir: "wiki", protectedHumanNotesHeading: "## Personal" };
+      const tool = createTrustedWriteNoteTool({ vaultDir, db: shared.db, layout });
+      const rel_path = "wiki/draft.md";
+      const write = (content: string) =>
+        tool.execute({ rel_path, title: "Pi", content, status: "draft" }, mockApi, BACKGROUND_CONTEXT);
+      await write("First");
+      const path = join(vaultDir, rel_path);
+      const initial = await readFile(path, "utf8");
+      expect(initial).toContain("## Personal");
+      const manual = "<!-- human-notes:start -->\r\n  Mine  \r\n<!-- human-notes:end -->";
+      const edited = initial.replace(/<!-- human-notes:start -->[\s\S]*?<!-- human-notes:end -->/, manual);
+      await writeFile(path, edited);
+      await write("Second");
+      const updated = await readFile(path, "utf8");
+      expect(updated).toContain("Second");
+      expect(updated).toContain(manual);
+      expectRejected(await write(updated.replace("Mine ", "Mine")), "HUMAN_NOTES_TAMPERED");
+      expect(await readFile(path, "utf8")).toBe(updated);
+      expect(await shared.db.all("SELECT version FROM vault_docs")).toEqual([{ version: 2 }]);
+      expect(await shared.db.all("SELECT rel_path FROM vault_fts")).toEqual([{ rel_path }]);
+
+      // Lossy UTF-8 decoding would turn the original byte into a replacement character.
+      const [before, after] = updated.split("Mine");
+      const damaged = Buffer.concat([Buffer.from(before!), Buffer.of(0xff), Buffer.from(after!)]);
+      await writeFile(path, damaged);
+      expectRejected(await write("Third"), "HUMAN_NOTES_TAMPERED");
+      expect(await readFile(path)).toEqual(damaged);
+      expect(await shared.db.all("SELECT version FROM vault_docs")).toEqual([{ version: 2 }]);
+    } finally {
+      await shared.close();
     }
   });
 
@@ -100,7 +194,7 @@ describe("Week 1 Tools Unit & Boundary Contracts", () => {
 });
 
 describe("Week 1 End-to-End Pi Durable Research Loop (MODE=replay)", () => {
-  it("executes URL -> fetch_web -> write_note -> Markdown + SQLite + unified OTel trace offline and persists across reopen", async () => {
+  it("executes URL -> fetch_web -> save_source -> write_note -> Markdown + SQLite + unified OTel trace offline and persists across reopen", async () => {
     const workDir = await makeTempDir("verivault-week1-e2e-");
     const dbPath = join(workDir, "verivault.sqlite");
     const vaultDir = join(workDir, "vault");
@@ -114,12 +208,14 @@ describe("Week 1 End-to-End Pi Durable Research Loop (MODE=replay)", () => {
     let runtime = await createVeriVaultRuntime({
       dbPath,
       vaultDir,
+      apiFormat: "openai-completions",
       apiKey: "sk-test-secret-12345",
       baseUrl: "https://api.openai.com/v1",
       modelId: "gpt-4o-mini",
       telemetryExporter: exporter,
       enableEnvLangfuse: false,
-      canaryTokens: ["CANARY_WEEK1_DO_NOT_LEAK"],
+      // Use a phrase in the mocked article to exercise redaction on actual tool output.
+      canaryTokens: ["SQLite WAL checkpoints"],
       now: clock.now,
       setTimer: clock.setTimer,
       onReport: (r) => {
@@ -129,7 +225,7 @@ describe("Week 1 End-to-End Pi Durable Research Loop (MODE=replay)", () => {
 
     try {
       const result = await runtime.runResearchUrl({
-        url: "https://example.com/articles/pi-durable-notes",
+        url,
         requestId: "req-week1-1",
       });
 
@@ -137,29 +233,35 @@ describe("Week 1 End-to-End Pi Durable Research Loop (MODE=replay)", () => {
       expect(reports).toEqual([]);
 
       expect(result.status).toBe("done");
-      expect(result.answerText).toContain("notes/pi-durable.md");
+      expect(result.answerText).toContain(notePath);
+      expect(result.answerText).toContain(sourcePath);
+      expect(proxy.entries.map((entry) => entry.method)).toEqual(["POST", "GET", "POST", "POST", "POST"]);
+      expect(runtime.vaultLayout).toMatchObject({ notesDir: "notes", sourcesDir: "sources" });
 
-      // Verify Markdown written on disk
-      const notePath = join(vaultDir, "notes", "pi-durable.md");
-      const noteText = await readFile(notePath, "utf8");
-      expect(noteText).toContain("Pi Durable Architecture Notes");
-      expect(noteText).toContain("outbox");
+      const note = await readFile(join(vaultDir, notePath), "utf8");
+      const source = await readFile(join(vaultDir, sourcePath), "utf8");
+      const parse = (markdown: string) => VaultFrontmatterSchema.parse(parseFrontmatter(markdown)?.data);
+      expect(parse(source)).toMatchObject({ kind: "source", status: "active", source_url: url });
+      expect(parse(note)).toMatchObject({
+        kind: "note", status: "active", sources: [sourcePath], title: "Pi Durable Architecture Notes",
+      });
+      expect(source).toContain("outbox");
+      expect(note).toContain("outbox");
+      expect(note).toContain("[[sources/pi-durable-notes]]");
+      expect(note).toContain("<!-- human-notes:start -->");
+      expect(note).toContain("<!-- human-notes:end -->");
 
-      // Verify vault_docs + vault_fts updated
-      const docRow = await runtime.adapter.get<{
-        rel_path: string;
-        version: number;
-        content_sha256: string;
-      }>("SELECT rel_path, version, content_sha256 FROM vault_docs WHERE rel_path = ?", "notes/pi-durable.md");
-      expect(docRow).toBeDefined();
-      expect(docRow?.version).toBe(1);
-      expect(docRow?.content_sha256).toMatch(/^[0-9a-f]{64}$/);
-
-      const ftsHits = await runtime.adapter.all<{ rel_path: string }>(
-        "SELECT rel_path FROM vault_fts WHERE vault_fts MATCH ?",
-        "outbox",
-      );
-      expect(ftsHits).toEqual([{ rel_path: "notes/pi-durable.md" }]);
+      const docsSql = "SELECT rel_path, kind, status, version, content_sha256 FROM vault_docs ORDER BY rel_path";
+      const docs = await runtime.db.all(docsSql);
+      expect(docs).toEqual([
+        { rel_path: notePath, kind: "note", status: "active", version: 1, content_sha256: sha256(note) },
+        { rel_path: sourcePath, kind: "source", status: "active", version: 1, content_sha256: sha256(source) },
+      ]);
+      const search = "SELECT rel_path FROM vault_fts WHERE vault_fts MATCH ?";
+      expect(await runtime.db.all(search + " ORDER BY rel_path", "outbox")).toEqual([
+        { rel_path: notePath }, { rel_path: sourcePath },
+      ]);
+      expect(await runtime.db.all(search + " AND kind = ?", "outbox", "note")).toEqual([{ rel_path: notePath }]);
 
       // Verify OTel spans share ONE unified traceId without leaking secrets
       await runtime.telemetry.flush();
@@ -167,8 +269,10 @@ describe("Week 1 End-to-End Pi Durable Research Loop (MODE=replay)", () => {
       const spanNames = spans.map((s) => s.name);
       expect(spanNames).toContain("pi.durable.submit");
       expect(spanNames).toContain("pi.durable.phase");
-      expect(spanNames).toContain("verivault.llm.response");
-      expect(spanNames).toContain("verivault.tool.call");
+      expect(spanNames.filter((name) => name === "verivault.llm.response")).toHaveLength(4);
+      const tools = spans.filter((s) => s.name === "verivault.tool.call");
+      expect(tools.map((s) => s.attributes["verivault.tool.name"])).toEqual(["fetch_web", "save_source", "write_note"]);
+      expect(tools.every((s) => s.attributes["verivault.tool.is_error"] === false)).toBe(true);
 
       const traceIds = new Set(
         spans
@@ -189,10 +293,12 @@ describe("Week 1 End-to-End Pi Durable Research Loop (MODE=replay)", () => {
         })),
       );
       expect(serializedSpans).not.toContain("sk-test-secret-12345");
-      expect(serializedSpans).not.toContain("CANARY_WEEK1_DO_NOT_LEAK");
+      expect(serializedSpans).not.toContain("SQLite WAL checkpoints");
+      expect(tools[0]?.attributes["verivault.tool.output_preview"]).toContain("[REDACTED]");
 
       // Close and reopen runtime on same DB to verify durable transcript persistence
       const conversationId = result.conversationId;
+      const transcript = await runtime.getConversationEntries(conversationId);
       await runtime.close();
 
       runtime = await createVeriVaultRuntime({
@@ -205,7 +311,9 @@ describe("Week 1 End-to-End Pi Durable Research Loop (MODE=replay)", () => {
       });
 
       const reopenedEntries = await runtime.getConversationEntries(conversationId);
-      expect(reopenedEntries.length).toBeGreaterThanOrEqual(4);
+      expect(reopenedEntries.length).toBeGreaterThanOrEqual(8);
+      expect(reopenedEntries).toEqual(transcript);
+      expect(await runtime.db.all(docsSql)).toEqual(docs);
     } finally {
       await runtime.close();
       await proxy.stop();
@@ -219,6 +327,7 @@ describe("Week 1 End-to-End Pi Durable Research Loop (MODE=replay)", () => {
     const exporter = new InMemorySpanExporter();
     const clock = createVirtualClock(1_765_000_000_000);
     let turn = 0;
+    const requests: { tools: { name: string }[] }[] = [];
 
     const server = setupServer(
       http.get("https://example.com/articles/responses-api", () =>
@@ -227,7 +336,8 @@ describe("Week 1 End-to-End Pi Durable Research Loop (MODE=replay)", () => {
           headers: { "content-type": "text/html; charset=utf-8" },
         }),
       ),
-      http.post("https://api.openai.com/v1/responses", () => {
+      http.post("https://api.openai.com/v1/responses", async ({ request }) => {
+        requests.push(await request.json() as { tools: { name: string }[] });
         turn += 1;
         if (turn === 1) {
           const args = JSON.stringify({ url: "https://example.com/articles/responses-api" });
@@ -346,6 +456,7 @@ describe("Week 1 End-to-End Pi Durable Research Loop (MODE=replay)", () => {
       dbPath,
       vaultDir,
       apiFormat: "openai-responses",
+      vaultLayout: { sourcesDir: "evidence", notesDir: "wiki" },
       apiKey: "sk-resp-secret-12345",
       baseUrl: "https://api.openai.com/v1",
       modelId: "gpt-4o-mini",
@@ -364,6 +475,11 @@ describe("Week 1 End-to-End Pi Durable Research Loop (MODE=replay)", () => {
       expect(result.status).toBe("done");
       expect(result.answerText).toContain("Responses API summary complete");
       expect(turn).toBe(2);
+      expect(JSON.stringify(requests[0])).toContain("evidence/");
+      expect(JSON.stringify(requests[0])).toContain("wiki/");
+      for (const request of requests) {
+        expect(request.tools.map((tool) => tool.name).sort()).toEqual(["fetch_web", "save_source", "write_note"]);
+      }
 
       await runtime.telemetry.flush();
       const spans = exporter.getFinishedSpans();

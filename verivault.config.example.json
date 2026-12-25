@@ -1,0 +1,6 @@
+{
+  "vaultDir": "./vault",
+  "sourcesDir": "sources",
+  "notesDir": "notes",
+  "protectedHumanNotesHeading": "## My Notes"
+}

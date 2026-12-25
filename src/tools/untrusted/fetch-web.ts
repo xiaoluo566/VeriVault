@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { defineTool, type ToolExecutionResult } from "@earendil-works/pi-durable";
 import { obj, str } from "@earendil-works/pi-schema";
 
@@ -85,6 +86,9 @@ export function createFetchWebTool(options: FetchWebToolOptions = {}) {
           url: parsed.toString(),
           status: response.status,
           chars: text.length,
+          etag: response.headers.get("etag"),
+          lastModified: response.headers.get("last-modified"),
+          contentSha256: createHash("sha256").update(text).digest("hex"),
         },
       };
     },
