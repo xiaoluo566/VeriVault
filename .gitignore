@@ -19,6 +19,7 @@ web/dist/
 # Test & coverage artifacts
 coverage/
 .vitest/
+.tmp-chaos/
 
 # Logs & OS files
 *.log
